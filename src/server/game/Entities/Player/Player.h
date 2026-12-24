@@ -1040,15 +1040,16 @@ struct PendingSpellCastRequest
 {
     uint32 spellId;
     uint32 category;
+    uint8 CastCount;
     WorldPacket requestPacket;
     bool isItem = false;
-    bool cancelInProgress = false;
     uint32 ItemEntry = 0;
     SystemTimePoint QueuedTime;
 
-    PendingSpellCastRequest(uint32 spellId, uint32 category, WorldPacket&& packet, bool item = false, bool cancel = false, uint32 itemEntry = 0)
-        : spellId(spellId), category(category), requestPacket(std::move(packet)), isItem(item) , cancelInProgress(cancel), ItemEntry(itemEntry),
-          QueuedTime(GameTime::GetSystemTime()) {}
+    PendingSpellCastRequest(uint32 spellId, uint32 category, uint8 castCount, WorldPacket&& packet, bool item = false,
+        uint32 itemEntry = 0)
+        : spellId(spellId), category(category), CastCount(castCount), requestPacket(std::move(packet)), isItem(item),
+          ItemEntry(itemEntry), QueuedTime(GameTime::GetSystemTime()) {}
 };
 
 class Player : public Unit, public GridObject<Player>
@@ -1173,7 +1174,8 @@ public:
     void SetHas310Flyer(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_HAS_310_FLYER; else m_ExtraFlags &= ~PLAYER_EXTRA_HAS_310_FLYER; }
     void SetPvPDeath(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_PVP_DEATH; else m_ExtraFlags &= ~PLAYER_EXTRA_PVP_DEATH; }
 
-    void GiveXP(uint32 xp, Unit* victim, float group_rate = 1.0f, bool isLFGReward = false);
+    // Returns the XP added, with the rested or Recruit-A-Friend bonus
+    uint32 GiveXP(uint32 xp, Unit* victim, float group_rate = 1.0f, bool isLFGReward = false);
     void GiveLevel(uint8 level);
 
     void InitStatsForLevel(bool reapplyMods = false);
@@ -1313,7 +1315,8 @@ public:
     bool IsTotemCategoryCompatiableWith(ItemTemplate const* pProto, uint32 requiredTotemCategoryId) const;
     InventoryResult CanUseItem(ItemTemplate const* pItem) const;
     [[nodiscard]] InventoryResult CanUseAmmo(uint32 item) const;
-    InventoryResult CanRollForItemInLFG(ItemTemplate const* item, WorldObject const* lootedObject) const;
+    // Need Before Greed: whether the player may choose Need for the item
+    InventoryResult CanRollNeedForItem(ItemTemplate const* proto) const;
     Item* StoreNewItem(ItemPosCountVec const& pos, uint32 item, bool update, int32 randomPropertyId = 0, bool refund = false);
     Item* StoreNewItem(ItemPosCountVec const& pos, uint32 item, bool update, int32 randomPropertyId, AllowedLooterSet& allowedLooters, bool refund = false);
     Item* StoreItem(ItemPosCountVec const& pos, Item* pItem, bool update);
@@ -1481,6 +1484,8 @@ public:
     bool GiveQuestSourceItem(Quest const* quest);
     bool TakeQuestSourceItem(uint32 questId, bool msg);
     uint32 CalculateQuestRewardXP(Quest const* quest);
+    bool IsQuestXPPaidAsMoney();                            // at the max level, or if a script says so
+    int32 GetQuestWindowMoney(Quest const* quest);          // for quest windows: reward or (negative) required money
     [[nodiscard]] bool GetQuestRewardStatus(uint32 quest_id) const;
     [[nodiscard]] QuestStatus GetQuestStatus(uint32 quest_id) const;
     void SetQuestStatus(uint32 questId, QuestStatus status, bool update = true);
@@ -1555,7 +1560,7 @@ public:
     [[nodiscard]] bool CanShareQuest(uint32 quest_id) const;
 
     void SendQuestComplete(uint32 quest_id);
-    void SendQuestReward(Quest const* quest, uint32 XP);
+    void SendQuestReward(Quest const* quest, uint32 XP, int32 money);
     void SendQuestFailed(uint32 questId, InventoryResult reason = EQUIP_ERR_OK);
     void SendQuestTimerFailed(uint32 quest_id);
     void SendCanTakeQuestResponse(QuestFailedReason msg) const;
@@ -2731,7 +2736,8 @@ public:
     std::deque<PendingSpellCastRequest> SpellQueue;
     PendingSpellCastRequest const* GetCastRequest(uint32 category) const;
     bool CanExecutePendingSpellCastRequest(SpellInfo const* spellInfo, uint32 itemEntry = 0);
-    void ExecuteOrCancelSpellCastRequest(PendingSpellCastRequest* castRequest, bool isCancel = false);
+    void ExecuteSpellCastRequest(PendingSpellCastRequest& request);
+    void CancelSpellCastRequests();
     bool CanRequestSpellCast(SpellInfo const* spellInfo, uint32 itemEntry = 0);
     [[nodiscard]] Optional<SystemTimePoint> GetQueuedCastEarliestGcdStart() const;
 
