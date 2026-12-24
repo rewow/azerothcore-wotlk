@@ -7318,6 +7318,9 @@ bool Unit::Attack(Unit* victim, bool meleeAttack)
                 if (!HasUnitState(UNIT_STATE_MELEE_ATTACKING))
                 {
                     AddUnitState(UNIT_STATE_MELEE_ATTACKING);
+                    if (Player* player = ToPlayer())
+                        player->ResetSwingErrorMsg();
+
                     SendMeleeAttackStart(victim);
                     return true;
                 }
@@ -7408,7 +7411,12 @@ bool Unit::Attack(Unit* victim, bool meleeAttack)
         setAttackTimer(OFF_ATTACK, std::max(getAttackTimer(OFF_ATTACK), getAttackTimer(BASE_ATTACK) + int32(CalculatePct(GetFloatValue(UNIT_FIELD_BASEATTACKTIME), 50))));
 
     if (meleeAttack)
+    {
+        if (Player* player = ToPlayer())
+            player->ResetSwingErrorMsg();
+
         SendMeleeAttackStart(victim);
+    }
 
     return true;
 }
@@ -8348,12 +8356,12 @@ void Unit::SendEnergizeSpellLog(Unit* victim, uint32 spellID, uint32 damage, Pow
 void Unit::EnergizeBySpell(Unit* victim, uint32 spellID, uint32 damage, Powers powerType, bool sendLog /*= true*/)
 {
     // The client updates the power from the energize log, so without the log it needs a power update
-    victim->ModifyPower(powerType, damage, !sendLog);
+    int32 const gain = victim->ModifyPower(powerType, damage, !sendLog);
 
     // Happiness is internal hunter pet state, not combat assistance — energizing it must not generate threat
     if (powerType != POWER_HAPPINESS)
         if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellID))
-            victim->GetThreatMgr().ForwardThreatForAssistingMe(this, float(damage) / 2.0f, spellInfo, true);
+            victim->GetThreatMgr().ForwardThreatForAssistingMe(this, float(gain) / 2.0f, spellInfo, true);
 
     if (sendLog)
         SendEnergizeSpellLog(victim, spellID, damage, powerType);
@@ -15021,6 +15029,14 @@ bool Unit::CreateVehicleKit(uint32 id, uint32 creatureEntry)
     m_vehicleKit = new Vehicle(this, vehInfo, creatureEntry);
     m_updateFlag |= UPDATEFLAG_VEHICLE;
     m_unitTypeMask |= UNIT_MASK_VEHICLE;
+
+    // The client takes both rates from the server. A player that becomes a vehicle keeps its own.
+    if (IsCreature())
+    {
+        m_speed_rate[MOVE_TURN_RATE] = vehInfo->m_turnSpeed / DefaultMoveSpeed[MOVE_TURN_RATE];
+        m_speed_rate[MOVE_PITCH_RATE] = vehInfo->m_pitchSpeed / DefaultMoveSpeed[MOVE_PITCH_RATE];
+    }
+
     return true;
 }
 
@@ -15437,9 +15453,11 @@ void Unit::KnockbackFrom(float x, float y, float speedXY, float speedZ)
         float vcos, vsin;
         GetSinCos(x, y, vsin, vcos);
 
+        uint32 const counter = player->GetSession()->GetOrderCounter();
+
         WorldPacket data(SMSG_MOVE_KNOCK_BACK, (8 + 4 + 4 + 4 + 4 + 4));
         data << GetPackGUID();
-        data << player->GetSession()->GetOrderCounter();        // movement counter
+        data << counter;                                        // movement counter
         data << float(vcos);                                    // x direction
         data << float(vsin);                                    // y direction
         data << float(speedXY);                                 // Horizontal speed
@@ -15449,6 +15467,7 @@ void Unit::KnockbackFrom(float x, float y, float speedXY, float speedZ)
         player->GetSession()->IncrementOrderCounter();
 
         player->SetCanKnockback(true);
+        player->SetPendingKnockback(counter);
         if (Player* self = ToPlayer())
             self->OnKnockbackSent();
     }

@@ -466,7 +466,9 @@ bool LootItem::AllowedForPlayer(Player const* player, ObjectGuid source) const
     // check quest requirements
     if (!pProto->HasFlagCu(ITEM_FLAGS_CU_IGNORE_QUEST_STATUS))
     {
-        if (needs_quest && !player->HasQuestForItem(itemid))
+        // For the items a quest requires, HasQuestForItem only counts the bank when it's given this pointer
+        bool showInLoot = true;
+        if (needs_quest && !player->HasQuestForItem(itemid, 0, false, &showInLoot))
             return false;
 
         // Hide quest starter items when quest is already started/rewarded,
@@ -868,6 +870,40 @@ void Loot::CountItemsForGroup(Group const* group, WorldObject const* lootSource)
             item.is_counted = true;
         }
     }
+}
+
+void Loot::UncountUnlistedItem(uint32 slot, Player const* masterLooter)
+{
+    bool const isQuestItem = slot >= items.size();
+    uint32 const index = isQuestItem ? slot - items.size() : slot;
+    LootItem& item = isQuestItem ? quest_items[index] : items[index];
+
+    // Every player sees the other items
+    if (item.is_looted || !item.is_counted || (!isQuestItem && item.conditions.empty()))
+        return;
+
+    for (auto const& [guid, list] : isQuestItem ? PlayerQuestItems : PlayerNonQuestNonFFAConditionalItems)
+        if (std::ranges::any_of(*list, [&](QuestItem const& listed) { return listed.index == index; }))
+            return;
+
+    // The master looter sees conditional items without having them listed, but can't reopen a corpse for them
+    if (masterLooter && !isQuestItem && (sourceGameObject || masterLooter->GetLootGUID() == sourceWorldObjectGUID) &&
+        (!item.rollWinnerGUID || item.rollWinnerGUID == masterLooter->GetGUID()) &&
+        item.AllowedForPlayer(masterLooter, sourceWorldObjectGUID))
+        return;
+
+    LowerUnlootedCount(item);
+    item.is_counted = false;
+}
+
+bool Loot::HasOpenWindow() const
+{
+    // A player who released the loot from too far away is still in PlayersLooting
+    return std::ranges::any_of(PlayersLooting, [&](ObjectGuid const& guid)
+    {
+        Player const* player = ObjectAccessor::FindPlayer(guid);
+        return player && player->GetLootGUID() == sourceWorldObjectGUID;
+    });
 }
 
 QuestItemList* Loot::FillQuestLoot(Player* player, WorldObject const* lootSource)
@@ -1346,12 +1382,33 @@ ByteBuffer& operator<<(ByteBuffer& b, LootView const& lv)
                 {
                     if (!showInLoot)
                     {
-                        const_cast<QuestItem*>(&(*qi))->is_looted = true;
-                        if (!item.freeforall)
+                        // Free for all items are counted once per player, the others once for everyone. A master
+                        // looter who can't loot the item has it listed too, only to give it to someone else.
+                        bool const isNeededByOthers = !item.freeforall &&
+                            std::ranges::any_of(lootPlayerQuestItems, [&](auto const& playerItems)
+                            {
+                                return playerItems.first != lv.viewer->GetGUID() &&
+                                    item.GetAllowedLooters().contains(playerItems.first) &&
+                                    std::ranges::any_of(*playerItems.second, [&](QuestItem const& listed)
+                                    {
+                                        return listed.index == qi->index && !listed.is_looted;
+                                    });
+                            });
+
+                        // The player has all the items they need, counting the bank: hide it only from them.
+                        // The master looter still sees it while someone who could loot it at the kill has it listed.
+                        if (lv.permission != MASTER_PERMISSION || !isNeededByOthers)
                         {
-                            item.is_looted = true;
+                            const_cast<QuestItem*>(&(*qi))->is_looted = true;
+                            if (!isNeededByOthers)
+                            {
+                                // Nobody who could loot it needs it now, so hide it from the master looter too
+                                l.LowerUnlootedCount(item);
+                                item.is_counted = false;
+                                item.is_looted = !item.freeforall;
+                            }
+                            continue;
                         }
-                        continue;
                     }
 
                     b << uint8(l.items.size() + (qi - q_list->begin()));

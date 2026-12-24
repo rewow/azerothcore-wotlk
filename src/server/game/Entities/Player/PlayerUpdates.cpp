@@ -28,6 +28,7 @@
 #include "InstanceScript.h"
 #include "Language.h"
 #include "Mail.h"
+#include "MoveSpline.h"
 #include "ObjectMgr.h"
 #include "OutdoorPvPMgr.h"
 #include "Pet.h"
@@ -74,6 +75,9 @@ void Player::Update(uint32 p_time)
 
     // Update cinematic camera (if needed)
     _cinematicMgr.UpdateCinematic(p_time);
+
+    if (RangedTimerRestartPending)
+        RestartRangedTimer();
 
     // used to implement delayed far teleports
     SetMustDelayTeleport(true);
@@ -252,8 +256,9 @@ void Player::Update(uint32 p_time)
                 _restTime = currTime;
 
                 float bubble = 0.125f * sWorld->getRate(RATE_REST_INGAME);
+                // Client automatically doubles the value sent so we have to divide it by 2
                 float extraPerSec =
-                    ((float) GetUInt32Value(PLAYER_NEXT_LEVEL_XP) / 72000.0f) *
+                    ((float) GetUInt32Value(PLAYER_NEXT_LEVEL_XP) / 144000.0f) *
                     bubble;
 
                 // speed collect rest bonus (section/in hour)
@@ -423,12 +428,21 @@ void Player::Update(uint32 p_time)
         TeleportTo(teleportStore_dest, teleportStore_options, nullptr, _teleportDestInstanceId);
     }
 
+    UpdateNearTeleportTimeout();
+
     if (!IsBeingTeleported() && bRequestForcedVisibilityUpdate)
     {
         bRequestForcedVisibilityUpdate = false;
         UpdateObjectVisibility(true, true);
         m_delayed_unit_relocation_timer = 0;
         RemoveFromNotify(NOTIFY_VISIBILITY_CHANGED);
+    }
+
+    // A teleport above can leave the world: the update then waits for the next map
+    if (_worldObjectUpdatePending && IsInWorld())
+    {
+        _worldObjectUpdatePending = false;
+        UpdateForQuestWorldObjects();
     }
 
     // On a flight path, local channels only change once the player has stayed in the same zone for 3 seconds
@@ -2289,21 +2303,44 @@ void Player::UpdateAchievementCriteria(AchievementCriteriaTypes type,
                                                 unit);
 }
 
+void Player::UpdateNearTeleportTimeout()
+{
+    // Until the client acks a near teleport, the server keeps the old position: finish it as the ack would, and
+    // keep ignoring the client's positions until its ack arrives, since they may predate the teleport
+    // Set first: a teleport the completion starts (zone update, delayed operations) replaces the wait
+    if (IsBeingTeleportedNear() && !HasDelayedTeleport() &&
+        GameTime::GetGameTime().count() >= GetSemaphoreTeleportNear() + NEAR_TELEPORT_ACK_TIMEOUT)
+    {
+        SetNearTeleportAckOverdue(true);
+        GetSession()->CompleteNearTeleport();
+    }
+}
+
 void Player::UpdateFallInformationIfNeed(MovementInfo const& minfo,
                                          uint16              opcode)
 {
+    bool const falling = minfo.HasMovementFlag(MOVEMENTFLAG_FALLING);
+
     // A knockback restarts the client fall timer but keeps the fall start, so the timer no longer bounds the fall
     if (opcode == CMSG_MOVE_KNOCK_BACK_ACK)
-    {
         m_lastFallFromClient = false;
-        return;
-    }
-
-    if (m_lastFallTime >= minfo.fallTime ||
-        m_lastFallZ <= minfo.pos.GetPositionZ() || opcode == MSG_MOVE_FALL_LAND)
+    // Once a fall is under way, the client fall timer no longer restarts it: a higher position, a landing or the
+    // client's fall reset still do
+    else if ((!(falling && IsFallingByClient()) && m_lastFallTime >= minfo.fallTime) ||
+             m_lastFallZ <= minfo.pos.GetPositionZ() || opcode == MSG_MOVE_FALL_LAND ||
+             opcode == CMSG_MOVE_FALL_RESET)
     {
         SetFallInformation(minfo.fallTime, minfo.pos.GetPositionZ());
         m_lastFallFromClient = true;
+    }
+
+    if (falling)
+        _clientFallSplineId = movespline->GetId();
+    else
+    {
+        _clientFallSplineId.reset();
+        // The start height can be kept from an earlier fall, but the next fall can't have begun before this packet
+        _lastFallServerTime = getMSTime();
     }
 }
 

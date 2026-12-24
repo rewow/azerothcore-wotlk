@@ -23,8 +23,8 @@
 #include "CharacterCache.h"
 #include "CharmInfo.h"
 #include "CinematicMgr.h"
-#include "DBCStores.h"
 #include "DatabaseEnvFwd.h"
+#include "DBCStores.h"
 #include "EnumFlag.h"
 #include "GameTime.h"
 #include "GroupReference.h"
@@ -549,9 +549,10 @@ enum MirrorTimerType
 {
     FATIGUE_TIMER      = 0,
     BREATH_TIMER       = 1,
-    FIRE_TIMER         = 2
+    FEIGN_DEATH_TIMER  = 2,
+    FIRE_TIMER         = 3  // lava damage interval, the client has no bar for it
 };
-#define MAX_TIMERS      3
+#define MAX_TIMERS      4
 #define DISABLED_MIRROR_TIMER   -1
 
 // 2^n values
@@ -1550,6 +1551,7 @@ public:
     [[nodiscard]] bool HasQuestForGO(int32 GOId) const;
     [[nodiscard]] bool HasQuest(uint32 questId) const;
     void UpdateForQuestWorldObjects();
+    [[nodiscard]] bool CanItemAffectWorldObjects(uint32 itemId) const;
     [[nodiscard]] bool CanShareQuest(uint32 quest_id) const;
 
     void SendQuestComplete(uint32 quest_id);
@@ -1619,6 +1621,7 @@ public:
     void RegenerateHealth();
     void setRegenTimerCount(uint32 time) {m_regenTimerCount = time;}
     void setWeaponChangeTimer(uint32 time) {m_weaponChangeTimer = time;}
+    void RestartRangedTimer();
 
     [[nodiscard]] uint32 GetMoney() const { return GetUInt32Value(PLAYER_FIELD_COINAGE); }
     bool ModifyMoney(int32 amount, bool sendError = true);
@@ -2018,6 +2021,7 @@ public:
     void SendAttackSwingDeadTarget();
     void SendAttackSwingNotInRange();
     void SendAttackSwingBadFacingAttack();
+    void ResetSwingErrorMsg() { m_swingErrorMsg = 0; } ///< A new attack reports its first failed swing again
     void SendAutoRepeatCancel(Unit* target);
     void SendExplorationExperience(uint32 Area, uint32 Experience);
 
@@ -2071,9 +2075,11 @@ public:
     {
         StopMirrorTimer(FATIGUE_TIMER);
         StopMirrorTimer(BREATH_TIMER);
-        StopMirrorTimer(FIRE_TIMER);
+        StopMirrorTimer(FEIGN_DEATH_TIMER);
+        m_MirrorTimer[FIRE_TIMER] = DISABLED_MIRROR_TIMER;
     }
-    bool IsMirrorTimerActive(MirrorTimerType type) { return m_MirrorTimer[type] == getMaxTimer(type); }
+    void UpdateFeignDeathTimer();
+    [[nodiscard]] bool IsMirrorTimerActive(MirrorTimerType type) const;
 
     bool CanJoinConstantChannelInZone(ChatChannelsEntry const* channel, AreaTableEntry const* zone);
 
@@ -2369,8 +2375,12 @@ public:
         m_lastFallTime = time;
         m_lastFallZ = z;
         m_lastFallFromClient = false;
+        _lastFallServerTime = getMSTime();
+        _clientFallSplineId.reset();
     }
     void HandleFall(MovementInfo const& movementInfo);
+    // The client's last movement status was falling, and no server spline has moved the player since
+    [[nodiscard]] bool IsFallingByClient() const;
 
     [[nodiscard]] bool canFlyInZone(uint32 mapid, uint32 zone, SpellInfo const* bySpell);
 
@@ -2689,6 +2699,13 @@ public:
 
     void SetMapChangeOrderCounter() { _mapChangeOrderCounter = GetSession()->GetOrderCounter(); }
     uint32 GetMapChangeOrderCounter() { return _mapChangeOrderCounter; }
+    [[nodiscard]] uint32 GetNearTeleportAckCounter() const { return _nearTeleportAckCounter; }
+    static constexpr time_t NEAR_TELEPORT_ACK_TIMEOUT = 10; // seconds
+    void UpdateNearTeleportTimeout();
+    // A teleport is pending, or the server finished a near teleport the client has not acked yet
+    [[nodiscard]] bool IsAwaitingTeleportAck() const { return IsBeingTeleported() || _nearTeleportAckOverdue; }
+    [[nodiscard]] bool IsNearTeleportAckOverdue() const { return _nearTeleportAckOverdue; }
+    void SetNearTeleportAckOverdue(bool overdue) { _nearTeleportAckOverdue = overdue; }
 
     static constexpr uint32 ROOT_ACK_GRACE_MS = 1000;
     static constexpr uint32 ROOT_LANDING_GRACE_MS = 5000;
@@ -2699,6 +2716,8 @@ public:
     [[nodiscard]] bool MatchesPendingRoot(uint32 counter) const { return _pendingRootCounter == counter; }
     [[nodiscard]] bool MatchesPendingUnroot(uint32 counter) const { return _pendingUnrootCounter == counter; }
     void ClearPendingUnroot() { _pendingUnrootCounter.reset(); }
+    void SetPendingKnockback(Optional<uint32> counter);
+    [[nodiscard]] bool MatchesPendingKnockback(uint32 counter) const { return _pendingKnockbackCounter == counter; }
     [[nodiscard]] bool IsRootEnforced() const;
 
     /*********************************************************/
@@ -2835,7 +2854,7 @@ protected:
     /***              ENVIRONMENTAL SYSTEM                 ***/
     /*********************************************************/
     void HandleSobering();
-    void SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen);
+    void SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen, uint32 SpellId = 0);
     void StopMirrorTimer(MirrorTimerType Type);
     void HandleDrowning(uint32 time_diff);
     int32 getMaxTimer(MirrorTimerType timer);
@@ -2934,6 +2953,7 @@ protected:
 
     uint32 m_drunkTimer;
     uint32 m_weaponChangeTimer;
+    bool RangedTimerRestartPending = false; // a weapon was put into a hand
 
     uint32 m_zoneUpdateId;
     uint32 m_zoneUpdateTimer;
@@ -3039,6 +3059,8 @@ private:
     uint32 m_lastFallTime;
     float  m_lastFallZ;
     bool   m_lastFallFromClient;
+    uint32 _lastFallServerTime = 0;
+    Optional<uint32> _clientFallSplineId;
 
     int32 m_MirrorTimer[MAX_TIMERS];
     uint8 m_MirrorTimerFlags;
@@ -3091,6 +3113,7 @@ private:
     Optional<float> _farSightDistance = { };
 
     bool _wasOutdoor;
+    bool _worldObjectUpdatePending = false;
 
     PlayerSettingMap m_charSettingsMap;
 
@@ -3101,11 +3124,14 @@ private:
     Optional<bool> _pendingCanFlyResync = { };
     Optional<SystemTimePoint> _executingCastRequestQueuedTime = { };
     uint32 _mapChangeOrderCounter;
+    uint32 _nearTeleportAckCounter = 0;
+    bool _nearTeleportAckOverdue = false;
     Optional<uint32> _rootAppliedTime;
     Optional<uint32> _rootLandingGraceStartTime;
     Optional<uint32> _pendingRootCounter;
     Optional<uint32> _pendingUnrootCounter;
     bool _rootAcked = false;
+    Optional<uint32> _pendingKnockbackCounter;
 
     // Defers zone channel changes during taxi flights, so a path zig-zagging between zones swaps channels at most once
     int32 _suppressZoneChannelChangesTimer;

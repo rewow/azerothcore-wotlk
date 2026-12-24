@@ -4662,10 +4662,19 @@ void Spell::update(uint32 difftime)
                     else
                         m_timer -= difftime;
                 }
+                else if (_missileTrajectoryWaitTimer > 0 && !HasUpdatedMissileTrajectory())
+                {
+                    if (difftime >= _missileTrajectoryWaitTimer)
+                        _missileTrajectoryWaitTimer = 0;
+                    else
+                        _missileTrajectoryWaitTimer -= difftime;
+                }
 
-                if (m_timer == 0 && !IsNextMeleeSwingSpell() && !IsAutoRepeat())
+                if (m_timer == 0 && (_missileTrajectoryWaitTimer == 0 || HasUpdatedMissileTrajectory()) &&
+                    !IsNextMeleeSwingSpell() && !IsAutoRepeat())
                     // don't CheckCast for instant spells - done in spell::prepare, skip duplicate checks, needed for range checks for example
                     cast(!m_casttime);
+
                 break;
             }
         case SPELL_STATE_CASTING:
@@ -5013,6 +5022,9 @@ void Spell::SendSpellStart()
     if (m_spellInfo->RuneCostID && m_spellInfo->PowerType == POWER_RUNE)
         castFlags |= CAST_FLAG_NO_GCD; // not needed, but Blizzard sends it
 
+    if (m_targets.HasTraj())
+        castFlags |= CAST_FLAG_ADJUST_MISSILE;
+
     PackedGuid realCasterGUID = m_caster->GetPackGUID();
     if (TempSummon const* tempSummon = unitCaster ? unitCaster->ToTempSummon() : nullptr)
     {
@@ -5052,6 +5064,13 @@ void Spell::SendSpellStart()
     }
 
     m_caster->SendMessageToSet(&data, true);
+
+    // Client-initiated cast-time trajectory spells call StartUpdatingMissileTrajectory on
+    // SMSG_SPELL_START and send CMSG_UPDATE_MISSILE_TRAJECTORY when the cast animation
+    // releases the missile (with a 2000 ms client-side force-release cap). Hold Spell::cast
+    // until that update arrives so SMSG_SPELL_GO does not cancel client trajectory correction.
+    if (m_timer > 0 && m_targets.HasTraj() && m_cast_count != 0 && GetCurrentContainer() == CURRENT_GENERIC_SPELL)
+        _missileTrajectoryWaitTimer = MISSILE_TRAJECTORY_WAIT_TIMEOUT;
 
     if (!m_spellInfo->IsChanneled() && unitCaster && unitCaster->IsPlayer() && unitCaster->ToPlayer()->NeedSendSpectatorData())
         ArenaSpectator::SendCommand_Spell(unitCaster->FindMap(), unitCaster->GetGUID(), "SPE", m_spellInfo->Id, m_timer);
@@ -5127,9 +5146,9 @@ void Spell::SendSpellGo()
     if (m_UniqueGOTargetInfo.empty() && std::all_of(m_UniqueTargetInfo.begin(), m_UniqueTargetInfo.end(), isMissed))
         castFlags |= CAST_FLAG_UNKNOWN_10;
 
-    // The hit targets come first in the packet, so the client needs to know when a chain starts at a missed one
+    // Hit targets come first in the packet, so tell the client to put misses first (chains and bouncing missiles)
     if (!m_UniqueTargetInfo.empty() && isMissed(m_UniqueTargetInfo.front()))
-        castFlags |= CAST_FLAG_UNKNOWN_11;
+        castFlags |= CAST_FLAG_PROCESS_MISSES_FIRST;
 
     PackedGuid realCasterGUID = m_caster->GetPackGUID();
     if (TempSummon const* tempSummon = unitCaster ? unitCaster->ToTempSummon() : nullptr)
@@ -6009,13 +6028,15 @@ void Spell::HandleThreatSpells()
         if (m_spellInfo->_IsPositiveSpell())
             target->GetThreatMgr().ForwardThreatForAssistingMe(unitCaster, threatToAdd, m_spellInfo);
         // for negative spells threat gets distributed among affected targets
-        // ignoreModifiers=true because flat SpellThreatEntry threat should not have modifiers applied twice
         else
         {
             if (!target->CanHaveThreatList())
                 continue;
             if (IsFromPreDeathAura() && !target->IsEngagedBy(unitCaster))
                 continue;
+            // the percentage of spell_threat is only for the threat of the damage, so AddThreat must not apply it here
+            if (threatToAdd != 0.0f) // a flat modifier would add threat to a missed spell
+                threatToAdd = ThreatManager::ApplyThreatModifiers(threatToAdd, unitCaster, m_spellInfo);
             target->GetThreatMgr().AddThreat(unitCaster, threatToAdd, m_spellInfo, true);
         }
     }
@@ -8503,6 +8524,9 @@ void Spell::Delayed() // only called in DealDamage()
 {
     Unit* unitCaster = m_caster->ToUnit();
     if (!unitCaster)// || !unitCaster->IsPlayer())
+        return;
+
+    if (m_timer <= 0)
         return;
 
     //if (m_spellState == SPELL_STATE_DELAYED)
