@@ -1012,6 +1012,40 @@ TEST_F(MasterLootGiveTest, CountsLeftoverItemStillBeingRolledFor)
 }
 
 // cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, CountsLeftoverItemAnotherGroupIsRollingFor)
+{
+    GroupObj->SetLootMethodForTest(GROUP_LOOT);
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+    item.is_counted = false;
+    Corpse->loot.unlootedCount = 0;
+    MasterLootTestGroup rollingGroup(FarMember, {});
+    rollingGroup.AddActiveRoll(&Corpse->loot, item, 0, 2, 1);
+
+    Corpse->loot.CountItemsForGroup(GroupObj.get(), Corpse);
+    EXPECT_TRUE(item.is_counted);
+    EXPECT_FALSE(Corpse->loot.isLooted());
+    rollingGroup.ClearRollsForTest();
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, CountsLeftoverItemWithoutGroupOnlyWhileRolledFor)
+{
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+    item.is_counted = false;
+    Corpse->loot.unlootedCount = 0;
+
+    Corpse->loot.CountItemsForGroup(nullptr, Corpse);
+    EXPECT_FALSE(item.is_counted);
+    EXPECT_TRUE(Corpse->loot.isLooted());
+
+    GroupObj->AddActiveRoll(&Corpse->loot, item, 0, 2, 1);
+    Corpse->loot.CountItemsForGroup(nullptr, Corpse);
+    EXPECT_TRUE(item.is_counted);
+    EXPECT_FALSE(Corpse->loot.isLooted());
+    GroupObj->ClearRollsForTest();
+}
+
+// cppcheck-suppress syntaxError
 TEST_F(MasterLootGiveTest, CountsLeftoverQuestItemOnlyWhileRolledFor)
 {
     GroupObj->SetLootMethodForTest(GROUP_LOOT);
@@ -1049,6 +1083,26 @@ TEST_F(MasterLootGiveTest, CountsLeftoverBlockedItemOnlyUnderMasterLoot)
     GroupObj->SetLootMethodForTest(MASTER_LOOT);
     Corpse->loot.CountItemsForGroup(GroupObj.get(), Corpse);
     EXPECT_EQ(Corpse->loot.unlootedCount, 1u);
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, RefusesSlotWithRollMissingFromGroupRolls)
+{
+    LootItem& item = AddNormalLootItem(TEST_LOOT_ITEM_ID, true);
+    MasterLootTestGroup rollingGroup(FarMember, {});
+    rollingGroup.AddActiveRoll(&Corpse->loot, item, 0, 1);
+
+    SendMasterGive(0, Member->GetGUID());
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 0u);
+    EXPECT_FALSE(item.is_looted);
+    EXPECT_EQ(Corpse->loot.unlootedCount, 1u);
+    ASSERT_EQ(MasterLootPacketCapture::Errors.size(), 1u);
+    EXPECT_EQ(MasterLootPacketCapture::Errors[0].Error, LOOT_ERROR_MASTER_OTHER);
+
+    rollingGroup.ClearRollsForTest();
+    SendMasterGive(0, Member->GetGUID());
+    EXPECT_EQ(Member->GetItemCount(TEST_LOOT_ITEM_ID), 1u);
+    EXPECT_TRUE(item.is_looted);
 }
 
 // cppcheck-suppress syntaxError
